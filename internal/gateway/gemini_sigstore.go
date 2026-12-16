@@ -25,11 +25,95 @@ const (
 
 var (
 	sigDir = func() string { return filepath.Join(settings.Dir(), "gemini-signatures") }
+	sigNow = time.Now // tests move it
 
 	sigPruneMu   sync.Mutex
 	sigPrunedAt  time.Time
 	sigPruneTick = time.Hour // a write lists the folder at most this often
 )
+
+// Every request carries its whole conversation, and every call in it
+// that refers to a kept signature had its file's time set again: a
+// Chtimes per call per turn (on Windows an open, SetFileTime and close),
+// so an agent 300 calls in at a few turns a second spent a core on it.
+// The time is read only by pruning, which keeps what was used within
+// sigKeep, so a file is marked when this process first uses it and then
+// at most once a sigTouchEvery, far under sigKeep. Its content is held
+// once read (sigHeld below).
+const (
+	sigTouchEvery  = 24 * time.Hour
+	sigTouchedMost = 100_000 // paths remembered; past it all are let go
+)
+
+var (
+	sigTouchMu sync.Mutex
+	sigTouched = map[string]time.Time{} // path: when this process last set its time
+)
+
+// sigTouch sets path's time to now when this process hasn't for
+// sigTouchEvery; written says the file was just written, so its time is
+// now already.
+func sigTouch(path string, written bool) {
+	now := sigNow()
+	sigTouchMu.Lock()
+	last, ok := sigTouched[path]
+	mark := !written && (!ok || now.Sub(last) >= sigTouchEvery)
+	if written || mark {
+		if !ok && len(sigTouched) >= sigTouchedMost {
+			clear(sigTouched) // a path let go is marked again on its next use
+		}
+		sigTouched[path] = now
+	}
+	sigTouchMu.Unlock()
+	if mark {
+		os.Chtimes(path, now, now)
+	}
+}
+
+// sigUntouch forgets path once its file is removed.
+func sigUntouch(path string) {
+	sigTouchMu.Lock()
+	delete(sigTouched, path)
+	if sig, ok := sigHeld[path]; ok {
+		sigHeldBytes -= len(sig)
+		delete(sigHeld, path)
+	}
+	sigTouchMu.Unlock()
+}
+
+// A file is named by its own hash, so what once hashed to its key is
+// that key's for good: once read or written it is held here, and the
+// next turns read none of it again (a read was an open, read and close
+// per call per turn, 300 of them on a turn 300 calls in). The store
+// forgets a key when its prune removes the file; a file removed or
+// changed by hand still reads as it was until magpie starts again,
+// never as another signature.
+const sigHeldMost = 32 << 20 // bytes held; past it all are let go
+
+var (
+	sigHeld      = map[string]string{} // path: its signature, under sigTouchMu
+	sigHeldBytes int
+)
+
+func sigHold(path, sig string) {
+	sigTouchMu.Lock()
+	if _, ok := sigHeld[path]; !ok {
+		if sigHeldBytes+len(sig) > sigHeldMost {
+			clear(sigHeld) // a key let go is read from its file again
+			sigHeldBytes = 0
+		}
+		sigHeld[path] = sig
+		sigHeldBytes += len(sig)
+	}
+	sigTouchMu.Unlock()
+}
+
+func sigHeldAt(path string) (string, bool) {
+	sigTouchMu.Lock()
+	sig, ok := sigHeld[path]
+	sigTouchMu.Unlock()
+	return sig, ok
+}
 
 func sigKey(sig string) string {
 	h := sha256.Sum256([]byte(sig))
@@ -41,9 +125,13 @@ func sigKey(sig string) string {
 func keepSignature(sig string) string {
 	key, dir := sigKey(sig), sigDir()
 	path := filepath.Join(dir, key)
+	if held, ok := sigHeldAt(path); ok && held == sig {
+		sigTouch(path, false)
+		return key
+	}
 	if b, err := os.ReadFile(path); err == nil && string(b) == sig {
-		now := time.Now()
-		os.Chtimes(path, now, now)
+		sigHold(path, sig)
+		sigTouch(path, false)
 		return key
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -59,6 +147,8 @@ func keepSignature(sig string) string {
 		os.Remove(tmp.Name())
 		return ""
 	}
+	sigHold(path, sig)
+	sigTouch(path, true)
 	pruneSignatures(dir)
 	return key
 }
@@ -73,24 +163,30 @@ func keptSignature(key string) string {
 		return ""
 	}
 	path := filepath.Join(sigDir(), key)
+	if sig, ok := sigHeldAt(path); ok {
+		sigTouch(path, false)
+		return sig
+	}
 	b, err := os.ReadFile(path)
 	if err != nil || len(b) == 0 || sigKey(string(b)) != key {
 		return ""
 	}
-	now := time.Now()
-	os.Chtimes(path, now, now)
-	return string(b)
+	sig := string(b)
+	sigHold(path, sig)
+	sigTouch(path, false)
+	return sig
 }
 
 // pruneSignatures removes, at most once per sigPruneTick, the signatures
 // not read for sigKeep and temp files a write left behind.
 func pruneSignatures(dir string) {
+	now := sigNow()
 	sigPruneMu.Lock()
-	if time.Since(sigPrunedAt) < sigPruneTick {
+	if now.Sub(sigPrunedAt) < sigPruneTick {
 		sigPruneMu.Unlock()
 		return
 	}
-	sigPrunedAt = time.Now()
+	sigPrunedAt = now
 	sigPruneMu.Unlock()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -101,9 +197,12 @@ func pruneSignatures(dir string) {
 		if err != nil || e.IsDir() {
 			continue
 		}
-		age := time.Since(info.ModTime())
+		age := now.Sub(info.ModTime())
 		if age > sigKeep || (e.Name()[0] == '.' && age > time.Hour) {
-			os.Remove(filepath.Join(dir, e.Name()))
+			path := filepath.Join(dir, e.Name())
+			if os.Remove(path) == nil {
+				sigUntouch(path)
+			}
 		}
 	}
 }
@@ -128,8 +227,7 @@ func noteSigner(sig, by string) {
 	dir := sigDir()
 	path := filepath.Join(dir, sigKey(sig)+signerExt)
 	if b, err := os.ReadFile(path); err == nil && string(b) == by {
-		now := time.Now()
-		os.Chtimes(path, now, now)
+		sigTouch(path, false)
 		return
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -145,6 +243,7 @@ func noteSigner(sig, by string) {
 		os.Remove(tmp.Name())
 		return
 	}
+	sigTouch(path, true)
 	pruneSignatures(dir)
 }
 
@@ -160,8 +259,7 @@ func signerOf(sig string) string {
 	if err != nil {
 		return ""
 	}
-	now := time.Now()
-	os.Chtimes(path, now, now)
+	sigTouch(path, false)
 	return string(b)
 }
 

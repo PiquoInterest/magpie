@@ -572,6 +572,12 @@ func TestKeptSignatureGoneOrChanged(t *testing.T) {
 	if err := os.WriteFile(path, []byte(sigFixtures()[0].sig), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// this process read it whole once: it keeps the key's own signature,
+	// never the other one now in the file
+	if got, back := unsignedID(id); got != "function-call-7" || back != sig {
+		t.Fatalf("a held signature read as %q, %d bytes", got, len(back))
+	}
+	heldForgotten() // as magpie started again
 	if got, back := unsignedID(id); got != id || back != "" {
 		t.Fatalf("a changed file read as %q, %d bytes", got, len(back))
 	}
@@ -613,22 +619,64 @@ func TestUnkeptSignatureRidesInTheID(t *testing.T) {
 // A signature not read for sigKeep goes when the folder is next pruned; one
 // read lately stays.
 func TestOldSignaturesPruned(t *testing.T) {
-	tick, dir := sigPruneTick, sigDir
-	t.Cleanup(func() { sigPruneTick, sigDir = tick, dir })
+	tick, dir, now := sigPruneTick, sigDir, sigNow
+	t.Cleanup(func() {
+		sigPruneTick, sigDir, sigNow = tick, dir, now
+		// pruned at a time ahead: later tests would prune nothing
+		sigPruneMu.Lock()
+		sigPrunedAt = time.Time{}
+		sigPruneMu.Unlock()
+	})
 	folder := t.TempDir()
 	sigPruneTick, sigDir = 0, func() string { return folder }
 	oldID, keptID := signedID("a", sigFixtures()[0].sig), signedID("b", sigFixtures()[1].sig)
 	key := func(id string) string { return filepath.Join(sigDir(), id[strings.LastIndex(id, sigEnd)+len(sigEnd):]) }
-	past := time.Now().Add(-sigKeep - time.Hour)
-	os.Chtimes(key(oldID), past, past)
-	os.Chtimes(key(keptID), past, past)
+	later := time.Now().Add(sigKeep + time.Hour)
+	sigNow = func() time.Time { return later }
 	unsignedID(keptID)                // read: kept another sigKeep
 	signedID("c", "c2lnbmF0dXJlLWM=") // a new signature written: the folder is pruned
 	if _, err := os.Stat(key(oldID)); !os.IsNotExist(err) {
 		t.Fatalf("an unread signature stayed: %v", err)
 	}
+	if _, back := unsignedID(oldID); back != "" {
+		t.Fatal("a pruned signature still read")
+	}
 	if _, back := unsignedID(keptID); back != sigFixtures()[1].sig {
 		t.Fatal("a signature read lately was pruned")
+	}
+}
+
+// A call in the history is asked for on every turn: its signature's file
+// is read each time, but its time set at most once a sigTouchEvery
+// (a Chtimes per call per turn held an agent's gateway at a core).
+func TestSignatureReadMarksItsFileDaily(t *testing.T) {
+	dir, now := sigDir, sigNow
+	t.Cleanup(func() { sigDir, sigNow = dir, now })
+	folder := t.TempDir()
+	sigDir = func() string { return folder }
+	at := time.Now()
+	sigNow = func() time.Time { return at }
+	sig := sigFixtures()[1].sig
+	id := signedID("function-call-7", sig)
+	path := filepath.Join(folder, id[strings.LastIndex(id, sigEnd)+len(sigEnd):])
+	unsignedID(id)
+	set := at.Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, set, set); err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		at = at.Add(time.Minute)
+		if _, back := unsignedID(id); back != sig {
+			t.Fatalf("read back %d bytes", len(back))
+		}
+	}
+	if info, _ := os.Stat(path); !info.ModTime().Equal(set) {
+		t.Fatalf("the file's time was set on a read within a day: %v, want %v", info.ModTime(), set)
+	}
+	at = at.Add(sigTouchEvery)
+	unsignedID(id)
+	if info, _ := os.Stat(path); info.ModTime().Before(at.Add(-time.Second)) {
+		t.Fatalf("a read a day on didn't mark the file: %v, want %v", info.ModTime(), at)
 	}
 }
 
@@ -693,5 +741,66 @@ func BenchmarkChatCallSignatures(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		chatCallSignatures(body, true, "google", true)
+	}
+}
+
+// heldForgotten has the store read its files again, as after magpie
+// starts again.
+func heldForgotten() {
+	sigTouchMu.Lock()
+	clear(sigHeld)
+	sigHeldBytes = 0
+	sigTouchMu.Unlock()
+}
+
+// A turn 300 calls in read 300 files again on every turn. A key read or
+// written once is held, so its file isn't read again: here it is gone
+// and still reads, through the signature and the reasoning paths alike.
+func TestKeptSignatureReadFromItsFileOnce(t *testing.T) {
+	fresh(t)
+	sig := sigFixtures()[1].sig
+	id := signedID("function-call-7", sig)
+	reasoned := reasonedID("call_1", []json.RawMessage{json.RawMessage(`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"e"}`)})
+	if err := os.RemoveAll(sigDir()); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, back := unsignedID(id); back != sig {
+			t.Fatalf("a written signature read its file again: %d bytes", len(back))
+		}
+		if own, items := unreasonedID(reasoned); own != "call_1" || len(items) != 1 {
+			t.Fatalf("written reasoning read its file again: %q %v", own, items)
+		}
+	}
+	// one read from the file is held the same way
+	heldForgotten()
+	id = signedID("function-call-8", sigFixtures()[0].sig)
+	heldForgotten()
+	if _, back := unsignedID(id); back != sigFixtures()[0].sig {
+		t.Fatalf("not read from its file: %d bytes", len(back))
+	}
+	if err := os.RemoveAll(sigDir()); err != nil {
+		t.Fatal(err)
+	}
+	if _, back := unsignedID(id); back != sigFixtures()[0].sig {
+		t.Fatalf("a read signature read its file again: %d bytes", len(back))
+	}
+}
+
+// What is held stays under sigHeldMost however many keys are read.
+func TestHeldSignaturesBounded(t *testing.T) {
+	t.Cleanup(heldForgotten)
+	heldForgotten()
+	big := strings.Repeat("s", 1<<20)
+	for i := range 3 * sigHeldMost >> 20 {
+		sigHold(strconv.Itoa(i), big)
+		if sigHeldBytes > sigHeldMost {
+			t.Fatalf("%d bytes held after %d keys", sigHeldBytes, i+1)
+		}
+	}
+	sigUntouch("0")
+	sigHold("again", big)
+	if sigHeldBytes > sigHeldMost {
+		t.Fatalf("%d bytes held", sigHeldBytes)
 	}
 }
