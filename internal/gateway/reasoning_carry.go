@@ -139,7 +139,9 @@ func unreasonCalls(r *Request) {
 				}
 				p.ID, items = id, its
 			case ToolResult:
-				id, _ := unreasonedID(p.CallID)
+				// a result needs only the call's own id, not its items:
+				// reading them was a file read per result per turn
+				id := reasonlessID(p.CallID)
 				if id == p.CallID {
 					continue
 				}
