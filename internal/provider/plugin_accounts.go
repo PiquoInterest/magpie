@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -416,17 +417,21 @@ func keepPluginPlan(pp plugin.Provider, key, plan string) {
 	if plan == "" {
 		return
 	}
+	agent := pluginAgent(pp)
+	// told on every reading and nearly always the same: the file is
+	// locked and read afresh only for a change
+	if now := sharedLogins(); func() bool {
+		i := pluginLoginAt(now, agent, key)
+		return i < 0 || now[i].Plan == plan
+	}() {
+		return
+	}
 	loginsMu.Lock()
 	defer loginsMu.Unlock()
 	ls := readLogins()
-	for i, l := range ls {
-		if l.Agent == pluginAgent(pp) && l.Home == key {
-			if l.Plan != plan {
-				ls[i].Plan = plan
-				_ = writeLogins(ls)
-			}
-			return
-		}
+	if i := pluginLoginAt(ls, agent, key); i >= 0 && ls[i].Plan != plan {
+		ls[i].Plan = plan
+		_ = writeLogins(ls)
 	}
 }
 
@@ -450,12 +455,19 @@ func notePluginLapse(pp plugin.Provider, key string, status int) {
 }
 
 // What plugin accounts' sign-ins were told of (a request's answer, a usage
-// reading, a sign-in) is counted, under loginsMu: pluginSignInTold
+// reading, a sign-in) is counted, under signInMu: pluginSignInTold
 // counts it all, and pluginSignInSaid has the count each account was last
 // told of at. A count, not a time: Windows' clock moves in ticks of up to
 // 15.6ms, and a reading begun just after an answer would read as begun
 // with it.
+//
+// The count is this process's own, so it needs no file lock. loginsMu, a
+// lock on a file, was taken for it on every answer and three times a
+// usage reading, and an agent with a hundred calls out queued them all
+// on that one file, past the 30s a request may wait to be routed. It is
+// now taken, after signInMu, only for a change to write.
 var (
+	signInMu         sync.Mutex
 	pluginSignInTold uint64
 	pluginSignInSaid = map[string]uint64{}
 )
@@ -465,8 +477,8 @@ const toldNow = ^uint64(0)
 
 // pluginSignInAt is the count a usage reading beginning now goes by.
 func pluginSignInAt() uint64 {
-	loginsMu.Lock()
-	defer loginsMu.Unlock()
+	signInMu.Lock()
+	defer signInMu.Unlock()
 	return pluginSignInTold
 }
 
@@ -486,8 +498,8 @@ func notePluginLapseOf(agent, key string, status int, began uint64, text func(us
 	if !refused && (status < 200 || status > 299) {
 		return
 	}
-	loginsMu.Lock()
-	defer loginsMu.Unlock()
+	signInMu.Lock()
+	defer signInMu.Unlock()
 	said := agent + "/" + key
 	if pluginSignInSaid[said] > began {
 		return
@@ -497,20 +509,39 @@ func notePluginLapseOf(agent, key string, status int, began uint64, text func(us
 		began = pluginSignInTold
 	}
 	pluginSignInSaid[said] = began
+	lapse := func(l savedLogin) string {
+		if refused {
+			return text(l.User)
+		}
+		return ""
+	}
+	// nearly every answer leaves the mark as it is: the file is locked
+	// and read afresh only for a change
+	if now := sharedLogins(); func() bool {
+		i := pluginLoginAt(now, agent, key)
+		return i < 0 || now[i].Lapsed == lapse(now[i])
+	}() {
+		return
+	}
+	loginsMu.Lock()
+	defer loginsMu.Unlock()
 	ls := readLogins()
-	for i, l := range ls {
-		if l.Agent == agent && l.Home == key {
-			want := ""
-			if refused {
-				want = text(l.User)
-			}
-			if l.Lapsed != want {
-				ls[i].Lapsed = want
-				_ = writeLogins(ls)
-			}
-			return
+	if i := pluginLoginAt(ls, agent, key); i >= 0 {
+		if want := lapse(ls[i]); ls[i].Lapsed != want {
+			ls[i].Lapsed = want
+			_ = writeLogins(ls)
 		}
 	}
+}
+
+// pluginLoginAt is where agent's account at key is in ls, -1 for none.
+func pluginLoginAt(ls []savedLogin, agent, key string) int {
+	for i, l := range ls {
+		if l.Agent == agent && l.Home == key {
+			return i
+		}
+	}
+	return -1
 }
 
 // lapsedText is what a plugin account the vendor refused says.
