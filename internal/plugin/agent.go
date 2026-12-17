@@ -11,6 +11,11 @@ import (
 // path to a *.agent.js (or .mjs). only is whether it is nothing else: no
 // OpenCode plugin for the host to load (no main, no exports).
 func Agent(target string) (file string, only bool) {
+	return lookOnce("Agent", target, agentLook)
+}
+
+// agentLook is Agent, read from the disk.
+func agentLook(target string) (file string, only bool) {
 	st, err := statAt(target, target)
 	if err != nil {
 		return "", false
