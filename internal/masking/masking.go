@@ -109,7 +109,34 @@ func ModelWanted(st settings.Settings) bool {
 }
 
 // onDisk says a local model is downloaded; a var for tests.
-var onDisk = pii.ManagedModelInstalled
+var onDisk = installedLately
+
+// installedSeen is pii.ManagedModelInstalled's last answer and when.
+var installedSeen struct {
+	sync.Mutex
+	at time.Time
+	on bool
+}
+
+// installedLately is pii.ManagedModelInstalled, asked again once its
+// answer is 5s old. Every request asks (ModelWanted), and each ask stats
+// both models' files: with Codex sending a few requests a second, a
+// thread of magpie's was in the file system for it on Windows. A model
+// downloaded or removed is seen within the 5s.
+func installedLately() bool {
+	now := time.Now()
+	installedSeen.Lock()
+	at, on := installedSeen.at, installedSeen.on
+	installedSeen.Unlock()
+	if !at.IsZero() && now.Sub(at) >= 0 && now.Sub(at) < 5*time.Second {
+		return on
+	}
+	on = pii.ManagedModelInstalled()
+	installedSeen.Lock()
+	installedSeen.at, installedSeen.on = now, on
+	installedSeen.Unlock()
+	return on
+}
 
 // fetched is when fetch last started each model's download, by id, so a
 // failed one is tried again an hour later rather than on every request.
