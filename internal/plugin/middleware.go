@@ -12,6 +12,11 @@ import (
 // .mjs). only is whether it is nothing else: no OpenCode plugin for the
 // host to load (no main, no exports).
 func Middleware(target string) (file string, only bool) {
+	return lookOnce("Middleware", target, middlewareLook)
+}
+
+// middlewareLook is Middleware, read from the disk.
+func middlewareLook(target string) (file string, only bool) {
 	st, err := statAt(target, target)
 	if err != nil {
 		return "", false
