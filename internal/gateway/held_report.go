@@ -242,10 +242,34 @@ func goroutineID() uint64 {
 	return v
 }
 
-// heldOwn is where goroutine gid stands now; zero when it isn't found.
+// Held requests give up together: an agent with 150 calls held 30s has
+// them all reach it in the same second, and each dump of every goroutine
+// stops the world, so each held the next ones longer (heldOwn's
+// runtime.Stack was most of magpie's CPU in such a burst). One dump
+// serves every give-up within heldDumpFor; a goroutine it doesn't hold
+// has one taken anew.
+const heldDumpFor = 2 * time.Second
+
+var (
+	heldDumpMu    sync.Mutex
+	heldDumpAt    time.Time
+	heldDump      string
+	heldDumpClock = time.Now // tests move it
+	heldDumps     int        // taken, for tests
+)
+
+// heldOwn is where goroutine gid stands now, or within heldDumpFor; zero
+// when it isn't found.
 func heldOwn(gid uint64) heldStack {
 	if gid == 0 {
 		return heldStack{}
+	}
+	heldDumpMu.Lock()
+	defer heldDumpMu.Unlock()
+	if heldDump != "" && heldDumpClock().Sub(heldDumpAt) < heldDumpFor {
+		if own := heldOf(heldDump, gid); own.stack != "" {
+			return own
+		}
 	}
 	buf := make([]byte, 1<<20)
 	for {
@@ -256,7 +280,9 @@ func heldOwn(gid uint64) heldStack {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
-	return heldOf(string(buf), gid)
+	heldDump, heldDumpAt = string(buf), heldDumpClock()
+	heldDumps++
+	return heldOf(heldDump, gid)
 }
 
 // heldOf is goroutine gid's stack in dump, every goroutine's as
