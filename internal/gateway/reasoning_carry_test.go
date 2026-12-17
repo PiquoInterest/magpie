@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -269,6 +270,28 @@ func TestSealedReasoningAskedOfGrokAlone(t *testing.T) {
 	}
 }
 
+// A tool result needs only its call's own id: taking the reasoning off
+// its id reads no kept file (each result in the history read one on
+// every turn).
+func TestResultIDReadsNoReasoning(t *testing.T) {
+	fresh(t)
+	id := reasonedID("call_1", []json.RawMessage{json.RawMessage(`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"e"}`)})
+	path := filepath.Join(sigDir(), id[strings.LastIndex(id, reasonTail)+len(reasonTail):])
+	set := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, set, set); err != nil {
+		t.Fatal(err)
+	}
+	sigUntouch(path) // a read now would mark the file
+	r := &Request{Messages: []Message{{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: id, Text: "ok"}}}}}
+	unreasonCalls(r)
+	if got := r.Messages[0].Parts[0].CallID; got != "call_1" {
+		t.Fatalf("the result answers %q", got)
+	}
+	if info, _ := os.Stat(path); !info.ModTime().Equal(set) {
+		t.Fatalf("the result's reasoning was read: its file's time is %v, was %v", info.ModTime(), set)
+	}
+}
+
 // An id whose kept reasoning magpie no longer has goes back as the call's
 // own, with no reasoning; one a client cut short, or any other id, goes as
 // it came.
@@ -282,6 +305,7 @@ func TestReasonedIDWithoutItsReasoning(t *testing.T) {
 		t.Fatalf("cut short: %q %v", own, items)
 	}
 	os.RemoveAll(sigDir())
+	heldForgotten() // as magpie started again
 	if own, items := unreasonedID(id); own != "call_1" || items != nil {
 		t.Fatalf("forgotten: %q %v", own, items)
 	}
