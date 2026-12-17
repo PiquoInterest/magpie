@@ -19591,7 +19591,7 @@ function applyPrefs(s, rate) {
       if (applyPrefs.ready) { tintPanel(450); tintTitleBar(460); }
     }
   }
-  if (!!s.reduceMotion !== (root.dataset.motion === "reduce")) window.holdStill(!!s.reduceMotion);
+  window.holdStill(!!s.reduceMotion); // data-motion is also "reduce" while the window is out of focus
   if (!!s.noBird !== birdOff()) {
     if (s.noBird) root.dataset.bird = "off"; else delete root.dataset.bird;
     skelWatch();
