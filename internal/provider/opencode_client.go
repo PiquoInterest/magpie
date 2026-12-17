@@ -418,8 +418,8 @@ func OpenCodeEnvironment(dir string) string {
 	if dir == "" {
 		dir, _ = os.UserHomeDir()
 	}
-	local := openCodeLocalDir(dir)
-	root, _, isRepo := openCodeRepository(local)
+	f := openCodeFolder(dir)
+	local, root, isRepo := f.local, f.root, f.repo
 	workspace := dir
 	if isRepo && root != local {
 		workspace = root
@@ -432,10 +432,7 @@ func OpenCodeEnvironment(dir string) string {
 	if platform == "windows" {
 		platform = "win32"
 	}
-	tmp := os.TempDir()
-	if real, err := filepath.EvalSymlinks(tmp); err == nil {
-		tmp = real
-	}
+	tmp := f.tmp
 	return strings.Join([]string{
 		"Here is some useful information about the environment you are running in:",
 		"<env>",
@@ -458,8 +455,8 @@ func OpenCodeProject(dir string) string {
 	if dir == "" {
 		dir, _ = os.UserHomeDir()
 	}
-	local := openCodeLocalDir(dir)
-	root, remote, isRepo := openCodeRepository(local)
+	f := openCodeFolder(dir)
+	local, root, remote, isRepo := f.local, f.root, f.remote, f.repo
 	var key string
 	switch {
 	case remote != "":
@@ -471,6 +468,62 @@ func OpenCodeProject(dir string) string {
 	}
 	sum := sha1.Sum([]byte(key))
 	return hex.EncodeToString(sum[:])
+}
+
+// openCodeFound is what a folder's environment block and project id are
+// made of: the folder with its links resolved, the repository it is in, and
+// the temporary folder, as found at at.
+type openCodeFound struct {
+	local, root, remote, tmp string
+	repo                     bool
+	at                       time.Time
+}
+
+// openCodeFresh is how long a folder's look is used again. Every request
+// to OpenCode's Zen asks for its block and its project id, each resolved
+// the folder's links, walked up to its .git and read its config, and the
+// temporary folder's links: dozens of file system calls a request, two of
+// them, five requests a second from a few Codex sessions, held a thread
+// or two of magpie's in the file system at all times on Windows. A
+// repository's root and remote change seldom; one changed is seen within
+// openCodeFresh.
+const openCodeFresh = 10 * time.Second
+
+var openCodeFolders struct {
+	sync.Mutex
+	m map[string]openCodeFound
+}
+
+// openCodeFolder is dir's look, made anew once openCodeFresh old.
+func openCodeFolder(dir string) openCodeFound {
+	now := time.Now()
+	openCodeFolders.Lock()
+	f, ok := openCodeFolders.m[dir]
+	openCodeFolders.Unlock()
+	if ok && now.Sub(f.at) >= 0 && now.Sub(f.at) < openCodeFresh {
+		return f
+	}
+	f = openCodeFound{local: openCodeLocalDir(dir), tmp: os.TempDir(), at: now}
+	f.root, f.remote, f.repo = openCodeRepository(f.local)
+	if real, err := filepath.EvalSymlinks(f.tmp); err == nil {
+		f.tmp = real
+	}
+	openCodeFolders.Lock()
+	// a session's folders are few; a map grown past them starts again
+	if openCodeFolders.m == nil || len(openCodeFolders.m) >= 256 {
+		openCodeFolders.m = map[string]openCodeFound{}
+	}
+	openCodeFolders.m[dir] = f
+	openCodeFolders.Unlock()
+	return f
+}
+
+// forgetOpenCodeFolders drops every folder's look, for tests that change
+// a folder and ask again at once.
+func forgetOpenCodeFolders() {
+	openCodeFolders.Lock()
+	openCodeFolders.m = nil
+	openCodeFolders.Unlock()
 }
 
 // openCodeLocalDir is dir with ~ for the home folder and its links
